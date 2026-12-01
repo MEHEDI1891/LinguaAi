@@ -246,7 +246,7 @@ async function requestTutorResponse(messages: OllamaMessage[], input: TutorInput
       messages,
       stream: false,
       format: tutorResponseFormat,
-      options: { temperature: 0.3, num_ctx: 2048, num_predict: 256, num_thread: 2 }
+      options: { temperature: 0.3, num_ctx: 1536, num_predict: 128, num_thread: 4 }
     })
   }, env.OLLAMA_TIMEOUT_MS)
 
