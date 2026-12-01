@@ -1,0 +1,28 @@
+# Secure LAN access for browser microphone permissions.
+# Usage: set LINGUAAI_LAN_HOSTNAME in .env, then run:
+# docker compose -f docker-compose.yml -f docker-compose.lan.yml up -d
+services:
+  caddy:
+    image: caddy:2.9-alpine
+    container_name: linguaai-caddy-lan
+    restart: unless-stopped
+    environment:
+      LINGUAAI_LAN_HOSTNAME: ${LINGUAAI_LAN_HOSTNAME:?Set LINGUAAI_LAN_HOSTNAME to your LAN IP or local DNS name}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile.lan:/etc/caddy/Caddyfile:ro
+      - linguaai_lan_caddy_data:/data
+      - linguaai_lan_caddy_config:/config
+    depends_on:
+      client:
+        condition: service_healthy
+      server:
+        condition: service_healthy
+    mem_limit: 128m
+    cpus: 0.25
+
+volumes:
+  linguaai_lan_caddy_data:
+  linguaai_lan_caddy_config:

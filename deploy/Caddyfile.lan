@@ -1,0 +1,15 @@
+# LAN HTTPS profile. Set LINGUAAI_LAN_HOSTNAME to the computer's LAN IP or a
+# local DNS name, then open https://<that-value> from another device.
+{$LINGUAAI_LAN_HOSTNAME} {
+    tls internal
+    encode zstd gzip
+
+    @api path /api/v1/*
+    handle @api {
+        reverse_proxy server:4000
+    }
+
+    handle {
+        reverse_proxy client:5173
+    }
+}

@@ -89,7 +89,7 @@ $serverEnvPath = Join-Path $root 'server\.env'
 $serverEnvLines = [System.IO.File]::ReadAllLines($serverEnvPath)
 $serverEnv = New-Object 'System.Collections.Generic.List[string]'
 foreach ($line in $serverEnvLines) {
-    if ($line -match '^(AI_PROVIDER|OLLAMA_BASE_URL|OLLAMA_MODEL|OLLAMA_TIMEOUT_MS|GEMINI_API_KEY|GEMINI_MODEL)=') {
+    if ($line -match '^(AI_PROVIDER|OLLAMA_BASE_URL|OLLAMA_MODEL|OLLAMA_TIMEOUT_MS|TTS_BASE_URL|GEMINI_API_KEY|GEMINI_MODEL)=') {
         continue
     }
     $serverEnv.Add($line)
@@ -98,6 +98,7 @@ $serverEnv.Add('AI_PROVIDER=ollama')
 $serverEnv.Add('OLLAMA_BASE_URL=http://localhost:11434')
 $serverEnv.Add('OLLAMA_MODEL=llama3.2:3b')
 $serverEnv.Add('OLLAMA_TIMEOUT_MS=180000')
+$serverEnv.Add('TTS_BASE_URL=http://speech:5000')
 [System.IO.File]::WriteAllLines($serverEnvPath, $serverEnv, (New-Object System.Text.UTF8Encoding($false)))
 
 npm install
@@ -128,5 +129,21 @@ if (-not $apiReady) {
     throw 'The local AI API did not become ready. Review docker compose logs ollama ollama-init server.'
 }
 
-Write-Host 'Starting the web client. Open the Local URL printed by Vite when it is ready.'
-npm run dev -w client
+Write-Host 'Waiting for the web client...'
+$clientReady = $false
+for ($attempt = 0; $attempt -lt 30; $attempt++) {
+    try {
+        $response = Invoke-WebRequest -Uri 'http://localhost:5173' -TimeoutSec 5
+        if ($response.StatusCode -eq 200) {
+            $clientReady = $true
+            break
+        }
+    } catch {}
+    Start-Sleep -Seconds 2
+}
+if (-not $clientReady) {
+    & $docker.Source compose ps
+    throw 'The web client did not become ready. Review docker compose logs client.'
+}
+
+Write-Host 'LinguaAI is ready at http://localhost:5173'

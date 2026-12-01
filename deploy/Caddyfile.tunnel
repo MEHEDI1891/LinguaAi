@@ -1,0 +1,23 @@
+# Cloudflare Quick Tunnel terminates public HTTPS and forwards to this local HTTP listener.
+# Keep Caddy HTTP-only so it does not attempt local certificate management.
+{
+    auto_https off
+}
+
+:80 {
+    encode zstd gzip
+
+    @api path /api/v1/*
+    handle @api {
+        reverse_proxy server:4000
+    }
+
+    @speech path /gradio*
+    handle @speech {
+        reverse_proxy speech:5000
+    }
+
+    handle {
+        respond "LinguaAI backend is online. The web client is hosted separately." 200
+    }
+}

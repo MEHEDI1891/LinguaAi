@@ -7,8 +7,12 @@ import { z } from 'zod'
 import authRouter, { requireAuth, type AuthRequest } from './auth.js'
 import { prisma } from './db.js'
 import { env } from './env.js'
+import { languageSchema, speechLanguageSchema } from './languages.js'
 import { AiServiceError, checkAiHealth, formatTutorResponse, generateTutorResponse } from './services/ai.service.js'
+import { listSpeechVoices, recognizeSpeech, SpeechServiceError, synthesizeSpeech } from './services/speech.service.js'
+import { wrapAsyncRoutes } from './utils/async-routes.js'
 const app=express()
+app.set('trust proxy', env.NODE_ENV === 'production' ? 1 : false)
 app.use(helmet())
 app.use(cors({
  origin:(origin,callback)=>{
@@ -23,11 +27,82 @@ app.use('/api/v1/auth',rateLimit({windowMs:15*60*1000,limit:80,standardHeaders:t
 app.get('/api/v1/health',async(_req,res)=>{
  const ai=await checkAiHealth()
  const ready=ai.status==='ready'
- res.status(ready?200:503).json({status:ready?'ok':'degraded',service:'LinguaAI API',ai:{provider:env.AI_PROVIDER,...ai}})
+ // Authentication and account creation must remain available while the optional
+ // AI provider is starting, unavailable, or missing its configured model.
+ res.status(200).json({status:ready?'ok':'degraded',service:'LinguaAI API',ai:{provider:env.AI_PROVIDER,...ai}})
 })
 app.use('/api/v1',requireAuth)
+app.get('/api/v1/tts/voices',async(req,res)=>{
+ const parsed=z.object({language:speechLanguageSchema}).safeParse(req.query)
+ if(!parsed.success){res.status(400).json({error:'Choose a supported practice language.'});return}
+ try{
+  const voices=await listSpeechVoices(parsed.data.language)
+  res.json({data:{voices}})
+ }catch(error){
+  if(error instanceof SpeechServiceError){
+   console.error('Local speech voice list failed',{code:error.code,diagnostic:error.diagnostic})
+   res.status(error.code==='unavailable'?503:error.code==='timeout'?504:502).json({error:'Local voice models are unavailable. Please try again shortly.'})
+   return
+  }
+  console.error('Speech voice list failed',{error:error instanceof Error?error.name:'unknown'})
+  res.status(500).json({error:'Could not load local voice models.'})
+ }
+})
+const speechRateLimiter=rateLimit({
+ windowMs:60*1000,
+ limit:20,
+ standardHeaders:true,
+ legacyHeaders:false,
+ handler:(_req,res)=>res.status(429).json({error:'Speech requests are temporarily limited. Please wait a moment and try again.'})
+})
+app.post('/api/v1/asr/recognize',speechRateLimiter,express.raw({type:req=>String(req.headers['content-type']||'').startsWith('multipart/form-data'),limit:'26mb'}),async(req:AuthRequest,res)=>{
+ const parsed=z.object({language:speechLanguageSchema.default('English')}).safeParse(req.query)
+ if(!parsed.success||!Buffer.isBuffer(req.body)){res.status(400).json({error:'The microphone recording is invalid.'});return}
+ const contentType=req.headers['content-type']
+ if(typeof contentType!=='string'){res.status(400).json({error:'The microphone recording is invalid.'});return}
+ try{
+  const text=await recognizeSpeech(req.body,contentType,parsed.data.language)
+  res.json({data:{text}})
+ }catch(error){
+  if(error instanceof SpeechServiceError){
+   console.error('Local ASR failed',{code:error.code,diagnostic:error.diagnostic})
+   res.status(error.code==='timeout'?504:error.code==='unavailable'?503:502).json({error:error.diagnostic==='The recording is missing or too large. Record a shorter message.'?error.diagnostic:'Local speech recognition is unavailable. Please try again.'})
+   return
+  }
+  console.error('ASR request failed',{error:error instanceof Error?error.name:'unknown'})
+  res.status(500).json({error:'Could not recognize the microphone recording.'})
+ }
+})
+app.post('/api/v1/tts/synthesize',speechRateLimiter,async(req:AuthRequest,res)=>{
+ const parsed=z.object({
+  text:z.string().trim().min(1).max(3000),
+  language:speechLanguageSchema,
+  voiceId:z.string().trim().min(1).max(64)
+ }).safeParse(req.body)
+ if(!parsed.success){res.status(400).json({error:'Speech text or voice selection is invalid.'});return}
+ try{
+  const audio=await synthesizeSpeech(parsed.data.text,parsed.data.language,parsed.data.voiceId)
+  res.setHeader('Content-Type','audio/wav')
+  res.setHeader('Content-Length',String(audio.byteLength))
+  res.send(Buffer.from(audio))
+ }catch(error){
+  if(error instanceof SpeechServiceError){
+   console.error('Local speech synthesis failed',{code:error.code,diagnostic:error.diagnostic})
+   const failures:Record<SpeechServiceError['code'],{status:number;message:string}>={
+    unavailable:{status:503,message:'The local voice service is offline. Please try again shortly.'},
+    timeout:{status:504,message:'Voice generation took too long. Please try again.'},
+    upstream_error:{status:502,message:'The selected local voice model could not generate audio. Please try again.'}
+   }
+   const failure=failures[error.code]
+   res.status(failure.status).json({error:failure.message})
+   return
+  }
+  console.error('Speech request failed',{error:error instanceof Error?error.name:'unknown'})
+  res.status(500).json({error:'Could not generate tutor speech. Please try again.'})
+ }
+})
 app.post('/api/v1/chat/sessions',async(req:AuthRequest,res)=>{
- const parsed=z.object({language:z.string().trim().min(1).max(40).default('English'),topic:z.string().trim().max(100).default('Free conversation')}).safeParse(req.body)
+ const parsed=z.object({language:languageSchema.default('English'),topic:z.string().trim().max(100).default('Free conversation')}).safeParse(req.body)
  if(!parsed.success){res.status(400).json({error:'Invalid session details.'});return}
  const session=await prisma.session.create({data:{userId:req.userId!,language:parsed.data.language,topic:parsed.data.topic}})
  res.status(201).json({data:{session}})
@@ -41,6 +116,16 @@ app.get('/api/v1/chat/sessions/:id',async(req:AuthRequest,res)=>{
  if(!session){res.status(404).json({error:'Session not found.'});return}
  const messages=await prisma.message.findMany({where:{sessionId:session.id},orderBy:{createdAt:'asc'}})
  res.json({data:{session,messages}})
+})
+app.delete('/api/v1/chat/sessions/:id',async(req:AuthRequest,res)=>{
+ try{
+  const result=await prisma.session.deleteMany({where:{id:req.params.id,userId:req.userId!}})
+  if(!result.count){res.status(404).json({error:'Session not found.'});return}
+  res.json({data:{success:true}})
+ }catch(error){
+  console.error('Conversation deletion failed',{error:error instanceof Error?error.name:'unknown'})
+  res.status(500).json({error:'Could not delete this conversation. Please try again.'})
+ }
 })
 const chatMessageLimiter=rateLimit({
  windowMs:60*1000,
@@ -74,7 +159,7 @@ app.post('/api/v1/chat/sessions/:id/messages',chatMessageLimiter,async(req:AuthR
   const createdAt=new Date()
   const [userMessage,reply]=await prisma.$transaction(async tx=>{
    const userMessage=await tx.message.create({data:{sessionId:session.id,role:'user',content:parsed.data.content,inputType:parsed.data.inputType,createdAt}})
-   const reply=await tx.message.create({data:{sessionId:session.id,role:'assistant',content:formatTutorResponse(tutor,session.user.nativeLanguage),createdAt:new Date(createdAt.getTime()+1)}})
+   const reply=await tx.message.create({data:{sessionId:session.id,role:'assistant',content:formatTutorResponse(tutor,session.user.nativeLanguage,parsed.data.content),createdAt:new Date(createdAt.getTime()+1)}})
    return [userMessage,reply] as const
   })
   res.json({data:{message:userMessage,reply,tutor}})
@@ -84,7 +169,7 @@ app.post('/api/v1/chat/sessions/:id/messages',chatMessageLimiter,async(req:AuthR
    const messages:Record<AiServiceError['code'],{status:number;message:string}>={
     unavailable:{status:503,message:'The local AI tutor is offline. Check that Ollama is running, then try again.'},
     timeout:{status:504,message:'The local AI tutor took too long to respond. Please try a shorter message and try again.'},
-    model_missing:{status:503,message:'The language model is not installed yet. Run the Ollama model setup and try again.'},
+    model_missing:{status:503,message:`The configured model ${env.OLLAMA_MODEL} is not installed. Run: ollama pull ${env.OLLAMA_MODEL}`},
     invalid_response:{status:502,message:'The local AI tutor returned an invalid response. Please try again.'},
     upstream_error:{status:502,message:'The local AI tutor is temporarily unavailable. Please try again.'}
    }
@@ -103,12 +188,33 @@ app.post('/api/v1/chat/sessions/:id/end',async(req:AuthRequest,res)=>{
  res.json({data:{success:true}})
 })
 app.get('/api/v1/progress/overview',async(req:AuthRequest,res)=>{
- const sessions=await prisma.session.findMany({where:{userId:req.userId!},include:{messages:true,evaluation:true}})
- const totalMessages=sessions.reduce((n,s)=>n+s.messages.filter(m=>m.role==='user').length,0)
- const evaluations=sessions.map(s=>s.evaluation).filter(Boolean) as NonNullable<typeof sessions[number]['evaluation']>[]
- const avg=(key:'grammarScore'|'vocabularyScore'|'fluencyScore'|'communicationScore')=>{const values=evaluations.map(e=>e[key]).filter((v):v is number=>v!==null);return values.length?Math.round(values.reduce((a,b)=>a+b,0)/values.length):null}
- const minutes=sessions.reduce((n,s)=>n+Math.max(1,Math.ceil(s.messages.length*0.7)),0)
- res.json({data:{sessions:sessions.length,totalMessages,practiceMinutes:minutes,averageScores:{grammar:avg('grammarScore'),vocabulary:avg('vocabularyScore'),fluency:avg('fluencyScore'),communication:avg('communicationScore')}}})
+ try{
+  const sessions=await prisma.session.findMany({where:{userId:req.userId!},select:{evaluation:true,messages:{select:{role:true,createdAt:true}}}})
+  const totalMessages=sessions.reduce((n,s)=>n+s.messages.filter(m=>m.role==='user').length,0)
+  const evaluations=sessions.map(s=>s.evaluation).filter(Boolean) as NonNullable<typeof sessions[number]['evaluation']>[]
+  const avg=(key:'grammarScore'|'vocabularyScore'|'fluencyScore'|'communicationScore')=>{const values=evaluations.map(e=>e[key]).filter((v):v is number=>v!==null);return values.length?Math.round(values.reduce((a,b)=>a+b,0)/values.length):null}
+  const minutes=Math.ceil(totalMessages*0.7)
+  const today=new Date()
+  today.setUTCHours(0,0,0,0)
+  const dailyActivity=Array.from({length:7},(_,index)=>{
+   const date=new Date(today)
+   date.setUTCDate(today.getUTCDate()-6+index)
+   const dateKey=date.toISOString().slice(0,10)
+   return {
+    day:new Intl.DateTimeFormat('en',{weekday:'short',timeZone:'UTC'}).format(date),
+    messages:sessions.reduce((count,session)=>count+session.messages.filter(message=>message.role==='user'&&message.createdAt.toISOString().slice(0,10)===dateKey).length,0)
+   }
+  })
+  res.json({data:{sessions:sessions.length,totalMessages,practiceMinutes:minutes,dailyActivity,averageScores:{grammar:avg('grammarScore'),vocabulary:avg('vocabularyScore'),fluency:avg('fluencyScore'),communication:avg('communicationScore')}}})
+ }catch(error){
+  console.error('Progress overview failed',{error:error instanceof Error?error.name:'unknown'})
+  res.status(500).json({error:'Could not load your practice summary. Please try again.'})
+ }
 })
-app.use((err:any,_req:express.Request,res:express.Response,_next:express.NextFunction)=>{console.error(err);res.status(500).json({error:'Something went wrong. Please try again.'})})
+wrapAsyncRoutes((app as any)._router ?? app)
+app.use((err:any,_req:express.Request,res:express.Response,_next:express.NextFunction)=>{
+ console.error('Unhandled API error',{name:err instanceof Error?err.name:'unknown'})
+ if(res.headersSent)return
+ res.status(500).json({error:'Something went wrong. Please try again.'})
+})
 app.listen(env.PORT,()=>console.log(`LinguaAI API listening on http://localhost:${env.PORT}`))

@@ -1,0 +1,27 @@
+# Zero-cost pilot option: run AI/API/database on your own PC and expose Caddy
+# through a Cloudflare Quick Tunnel. The Quick Tunnel URL is temporary.
+services:
+  client:
+    profiles: ["local"]
+
+  caddy:
+    image: caddy:2.9-alpine
+    container_name: linguaai-caddy-tunnel
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:80"
+    volumes:
+      - ./deploy/Caddyfile.tunnel:/etc/caddy/Caddyfile:ro
+      - linguaai_tunnel_caddy_data:/data
+      - linguaai_tunnel_caddy_config:/config
+    depends_on:
+      server:
+        condition: service_healthy
+      speech:
+        condition: service_healthy
+    mem_limit: 128m
+    cpus: 0.25
+
+volumes:
+  linguaai_tunnel_caddy_data:
+  linguaai_tunnel_caddy_config:

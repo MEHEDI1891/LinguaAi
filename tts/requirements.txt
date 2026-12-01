@@ -1,0 +1,9 @@
+fastapi>=0.115,<1
+faster-whisper>=1.1,<2
+av>=11,<19
+gradio>=5.50,<6
+huggingface-hub>=0.34,<1
+piper-tts>=1.2,<2
+python-multipart>=0.0.9,<1
+uvicorn[standard]>=0.30,<1
+audioop-lts>=0.2; python_version>="3.13"

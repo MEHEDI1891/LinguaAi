@@ -1,49 +1,28 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { selectSpeechVoice, speak } from './voice'
+import { describe, expect, it } from 'vitest'
+import { getSpeechLanguage, supportsSpeechOutput } from './voice'
 
-const voices = [
-  { voiceURI: 'english', name: 'English Voice', lang: 'en-US', default: true },
-  { voiceURI: 'spanish', name: 'Spanish Voice', lang: 'es-ES', default: false },
-  { voiceURI: 'mexican', name: 'Mexican Voice', lang: 'es-MX', default: false }
-]
-
-afterEach(() => {
-  vi.unstubAllGlobals()
-})
-
-describe('speech voice selection', () => {
-  it('uses the voice explicitly selected by the user', () => {
-    expect(selectSpeechVoice(voices, 'en-US', 'mexican')?.voiceURI).toBe('mexican')
+describe('local speech language selection', () => {
+  it('recognizes Bengali-script replies while leaving Bengali speech output disabled', () => {
+    expect(getSpeechLanguage('চলুন অনুশীলন করি।', 'English')).toBe('Bangla')
+    expect(supportsSpeechOutput('Bangla')).toBe(false)
   })
 
-  it('matches the practice language when automatic selection is enabled', () => {
-    expect(selectSpeechVoice(voices, 'es-ES')?.voiceURI).toBe('spanish')
-  })
-
-  it('falls back to a voice for the same base language', () => {
-    expect(selectSpeechVoice(voices, 'es-AR')?.voiceURI).toBe('spanish')
-  })
-
-  it('speaks with the voice selected by the user', () => {
-    class FakeUtterance {
-      lang = ''
-      voice: SpeechSynthesisVoice | null = null
-      onerror: ((event: SpeechSynthesisErrorEvent) => void) | null = null
-
-      constructor(readonly text: string) {}
+  it('supports local multilingual speech for the configured Piper languages', () => {
+    for (const language of ['English', 'Spanish', 'French', 'German']) {
+      expect(supportsSpeechOutput(language)).toBe(true)
     }
-    const play = vi.fn((utterance: FakeUtterance) => utterance)
-    vi.stubGlobal('SpeechSynthesisUtterance', FakeUtterance)
-    vi.stubGlobal('window', {
-      speechSynthesis: {
-        getVoices: () => voices,
-        cancel: vi.fn(),
-        speak: play
-      }
-    })
+  })
 
-    expect(speak('Hola', 'es-ES', 'mexican')).toBe(true)
-    expect(play.mock.calls[0][0].voice?.voiceURI).toBe('mexican')
-    expect(play.mock.calls[0][0].lang).toBe('es-MX')
+  it('uses English when the tutor replies in English, regardless of selected practice language', () => {
+    expect(getSpeechLanguage('Hello, how are you today?', 'Spanish')).toBe('English')
+  })
+
+  it('detects Japanese text but does not claim local Piper speech support', () => {
+    expect(getSpeechLanguage('こんにちは。', 'English')).toBe('Japanese')
+    expect(supportsSpeechOutput('Japanese')).toBe(false)
+  })
+
+  it('uses the selected practice language for other supported language text', () => {
+    expect(getSpeechLanguage('¡Hola! ¿Cómo estás?', 'Spanish')).toBe('Spanish')
   })
 })

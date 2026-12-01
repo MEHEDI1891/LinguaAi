@@ -8,22 +8,30 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env}
       POSTGRES_DB: ${POSTGRES_DB:?Copy .env.example to .env}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - linguaai_pgdata:/var/lib/postgresql/data
+    mem_limit: 512m
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
       interval: 5s
       timeout: 5s
       retries: 10
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.6.8
     container_name: linguaai-ollama
     restart: unless-stopped
     volumes:
       - linguaai_ollama_data:/root/.ollama
+    environment:
+      OLLAMA_NUM_PARALLEL: 1
+      OLLAMA_MAX_LOADED_MODELS: 1
+      OLLAMA_MAX_QUEUE: 4
+      OLLAMA_KEEP_ALIVE: 10m
     ports:
       - "127.0.0.1:11434:11434"
+    mem_limit: 2300m
+    cpus: 2.0
     healthcheck:
       test: ["CMD-SHELL", "ollama list >/dev/null 2>&1"]
       interval: 10s
@@ -31,51 +39,112 @@ services:
       retries: 30
       start_period: 30s
   ollama-init:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.6.8
     container_name: linguaai-ollama-init
     depends_on:
       ollama:
         condition: service_healthy
     environment:
       OLLAMA_HOST: http://ollama:11434
-      OLLAMA_MODEL: llama3.2:3b
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
     entrypoint: ["/bin/sh", "-c"]
     command: ["ollama show \"$$OLLAMA_MODEL\" >/dev/null 2>&1 || ollama pull \"$$OLLAMA_MODEL\""]
     restart: "no"
+  speech:
+    build:
+      context: ./tts
+      dockerfile: Dockerfile
+    container_name: linguaai-speech
+    restart: unless-stopped
+    volumes:
+      - linguaai_voice_data:/data
+    tmpfs:
+      - /tmp/linguaai-audio:size=64m,mode=1777
+    environment:
+      CLIENT_ORIGIN: ${CLIENT_ORIGIN:-http://localhost:5173}
+      VOICE_DATA_DIR: /data
+      AUDIO_TEMP_DIR: /tmp/linguaai-audio
+      WHISPER_MODEL: ${WHISPER_MODEL:-tiny}
+      GRADIO_ANALYTICS_ENABLED: "False"
+    ports:
+      - "127.0.0.1:5000:5000"
+    mem_limit: 2200m
+    cpus: 1.5
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/info', timeout=3).read()"
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
   server:
     build:
-      context: ./server
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: server/Dockerfile
     container_name: linguaai-api
     restart: unless-stopped
     env_file:
       - ./server/.env
     environment:
       PORT: 4000
-      NODE_ENV: development
+      NODE_ENV: ${NODE_ENV:-development}
       CLIENT_ORIGIN: ${CLIENT_ORIGIN:-http://localhost:5173}
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?schema=public
       AI_PROVIDER: ollama
       OLLAMA_BASE_URL: http://ollama:11434
-      OLLAMA_MODEL: llama3.2:3b
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
       OLLAMA_TIMEOUT_MS: ${OLLAMA_TIMEOUT_MS:-180000}
+      TTS_BASE_URL: http://speech:5000
     ports:
-      - "4000:4000"
+      - "127.0.0.1:4000:4000"
     depends_on:
       db:
         condition: service_healthy
-      ollama-init:
-        condition: service_completed_successfully
+      speech:
+        condition: service_healthy
+    mem_limit: 768m
+    cpus: 1.0
     healthcheck:
       test:
         - CMD
         - node
         - -e
-        - "fetch('http://127.0.0.1:4000/api/v1/health').then(async r => { const body = await r.json(); process.exit(r.ok && body.ai.status === 'ready' ? 0 : 1) }).catch(() => process.exit(1))"
+        - "fetch('http://127.0.0.1:4000/api/v1/health').then(async r => { const body = await r.json(); process.exit(r.ok && ['ok','degraded'].includes(body.status) ? 0 : 1) }).catch(() => process.exit(1))"
       interval: 15s
       timeout: 5s
       retries: 5
       start_period: 30s
+  client:
+    build:
+      context: .
+      dockerfile: client/Dockerfile
+    container_name: linguaai-client
+    restart: unless-stopped
+    environment:
+      VITE_API_URL: ${VITE_API_URL:-/api/v1}
+      VITE_VOICE_UI_URL: ${VITE_VOICE_UI_URL:-http://localhost:5000/gradio/}
+      VITE_DEV_API_PROXY: http://server:4000
+    ports:
+      - "127.0.0.1:5173:5173"
+    mem_limit: 384m
+    cpus: 0.5
+    depends_on:
+      server:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:5173').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
 volumes:
   linguaai_pgdata:
   linguaai_ollama_data:
+  linguaai_voice_data:

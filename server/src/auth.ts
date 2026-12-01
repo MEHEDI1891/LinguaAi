@@ -5,6 +5,8 @@ import crypto from 'node:crypto'
 import { z } from 'zod'
 import { prisma } from './db.js'
 import { env } from './env.js'
+import { languageSchema } from './languages.js'
+import { wrapAsyncRoutes } from './utils/async-routes.js'
 export type AuthRequest = Request & { userId?: string }
 const router = Router()
 const publicUser = (u:any) => ({id:u.id,name:u.name,email:u.email,nativeLanguage:u.nativeLanguage,targetLanguage:u.targetLanguage,level:u.level})
@@ -26,7 +28,7 @@ export async function requireAuth(req:AuthRequest,res:Response,next:NextFunction
  try{const payload=jwt.verify(token,env.JWT_ACCESS_SECRET) as any;req.userId=payload.sub;next()}
  catch{res.status(401).json({error:'Your session has expired. Please sign in again.'})}
 }
-const registerSchema=z.object({name:z.string().trim().min(2).max(80),email:z.string().email().max(254),password:z.string().min(8).max(72),nativeLanguage:z.string().max(40).default('Bengali'),targetLanguage:z.string().max(40).default('English'),level:z.enum(['A1','A2','B1','B2','C1']).default('A2')})
+const registerSchema=z.object({name:z.string().trim().min(2).max(80),email:z.string().email().max(254),password:z.string().min(8).max(72),nativeLanguage:languageSchema.default('Bengali'),targetLanguage:languageSchema.default('English'),level:z.enum(['A1','A2','B1','B2','C1']).default('A2')})
 router.post('/register',async(req,res)=>{
  const parsed=registerSchema.safeParse(req.body);if(!parsed.success){res.status(400).json({error:'Please check your registration details.'});return}
  const {name,email,password,nativeLanguage,targetLanguage,level}=parsed.data
@@ -63,4 +65,20 @@ router.get('/me',requireAuth,async(req:AuthRequest,res)=>{
  if(!user){res.status(404).json({error:'User not found.'});return}
  res.json({data:{user:publicUser(user)}})
 })
+router.patch('/me',requireAuth,async(req:AuthRequest,res)=>{
+ const parsed=z.object({
+  targetLanguage:languageSchema.optional(),
+  level:z.enum(['A1','A2','B1','B2','C1']).optional()
+ }).strict().refine(value=>value.targetLanguage!==undefined||value.level!==undefined).safeParse(req.body)
+ if(!parsed.success){res.status(400).json({error:'Choose a valid target language or proficiency level.'});return}
+ try{
+  const user=await prisma.user.update({where:{id:req.userId!},data:parsed.data})
+  res.json({data:{user:publicUser(user)}})
+ }catch(error){
+  console.error('Profile preference update failed',{error:error instanceof Error?error.name:'unknown'})
+  res.status(500).json({error:'Could not save your learning preferences.'})
+ }
+})
+wrapAsyncRoutes(router)
+
 export default router
