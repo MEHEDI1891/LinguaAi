@@ -5,11 +5,11 @@
   "rewrites": [
     {
       "source": "/api/v1/:path*",
-      "destination": "/api/proxy/:path*"
+      "destination": "/api/proxy?path=:path*"
     }
   ],
   "functions": {
-    "api/proxy/[...path].ts": {
+    "api/proxy.ts": {
       "maxDuration": 60
     }
   }

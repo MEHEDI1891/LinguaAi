@@ -21,10 +21,18 @@ async function readRequestBody(request: IncomingMessage): Promise<Buffer | undef
   for await (const chunk of request) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     size += buffer.length
-    if (size > 1024 * 1024) throw new Error('Request body exceeds proxy limit')
+    if (size > 26 * 1024 * 1024) throw new Error('Request body exceeds proxy limit')
     chunks.push(buffer)
   }
   return Buffer.concat(chunks)
+}
+
+function getBackendPath(request: IncomingMessage): string | undefined {
+  const incoming = new URL(request.url || '/', 'https://vercel.invalid')
+  const pathQuery = incoming.searchParams.get('path')
+  if (pathQuery !== null) return pathQuery.replace(/^\/+/, '')
+  if (incoming.pathname.startsWith(PREFIX + '/')) return incoming.pathname.slice(PREFIX.length + 1)
+  return undefined
 }
 
 export default async function handler(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -47,15 +55,17 @@ export default async function handler(request: IncomingMessage, response: Server
   }
 
   try {
-    const incoming = new URL(request.url || '/', 'https://vercel.invalid')
-    if (!incoming.pathname.startsWith(PREFIX)) {
+    const backendPath = getBackendPath(request)
+    if (!backendPath || backendPath.includes('..')) {
       response.statusCode = 404
       response.end('Not found')
       return
     }
 
-    const suffix = incoming.pathname.slice(PREFIX.length)
-    const upstream = new URL(`/api/v1${suffix}${incoming.search}`, backend)
+    const incoming = new URL(request.url || '/', 'https://vercel.invalid')
+    const query = new URLSearchParams(incoming.searchParams)
+    query.delete('path')
+    const upstream = new URL(`/api/v1/${backendPath}${query.toString() ? `?${query.toString()}` : ''}`, backend)
     const headers = new Headers()
     for (const name of FORWARDED_HEADERS) {
       const value = request.headers[name]
